@@ -1,875 +1,479 @@
-
 from __future__ import annotations
 
 import sys
-import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QApplication,
-    QComboBox,
-    QFileDialog,
-    QGroupBox,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QListWidget,
-    QListWidgetItem,
-    QMainWindow,
-    QMessageBox,
-    QPushButton,
-    QTableWidget,
-    QTableWidgetItem,
-    QTextEdit,
-    QVBoxLayout,
-    QGridLayout,
-    QWidget,
+    QApplication, QComboBox, QFileDialog, QGridLayout, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPushButton, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QStackedWidget,
+    QAbstractItemView,
 )
 
 from openpyxl import load_workbook
 
 from .engine import (
-    MappingRule,
-    normalize_cell,
-    normalize_range,
-    run_mappings,
+    AutomationStep, normalize_cell, normalize_range,
+    calculate_destination_range, run_automation,
 )
 
-
-# ============================================================
-# EXCEL ADDRESS HELPERS
-# ============================================================
-
-CELL_PATTERN = re.compile(
-    r"^\$?([A-Z]{1,3})\$?([1-9][0-9]*)$",
-    re.IGNORECASE,
-)
-
-
-def cell_to_position(cell):
-
-    cell = normalize_cell(cell)
-
-    match = CELL_PATTERN.fullmatch(cell)
-
-    column, row = match.groups()
-
-    column_number = 0
-
-    for char in column:
-        column_number = column_number * 26 + ord(char) - 64
-
-    return int(row), column_number
-
-
-def position_to_column(column_number):
-
-    result = ""
-
-    while column_number:
-
-        column_number, remainder = divmod(
-            column_number - 1,
-            26
-        )
-
-        result = chr(65 + remainder) + result
-
-    return result
-
-
-def calculate_destination_range(source_range, destination_cell):
-
-    source_range = normalize_range(source_range)
-    destination_cell = normalize_cell(destination_cell)
-
-    parts = source_range.split(":")
-
-    source_start = parts[0]
-    source_end = parts[-1]
-
-    start_row, start_column = cell_to_position(source_start)
-    end_row, end_column = cell_to_position(source_end)
-
-    destination_row, destination_column = cell_to_position(
-        destination_cell
-    )
-
-    row_count = end_row - start_row + 1
-    column_count = end_column - start_column + 1
-
-    destination_end_row = destination_row + row_count - 1
-    destination_end_column = destination_column + column_count - 1
-
-    if destination_end_row > 1048576:
-        raise ValueError("Destination exceeds Excel row limit.")
-
-    if destination_end_column > 16384:
-        raise ValueError("Destination exceeds Excel column limit.")
-
-    end_column_letter = position_to_column(
-        destination_end_column
-    )
-
-    return (
-        f"{destination_cell}:"
-        f"{end_column_letter}{destination_end_row}"
-    )
-
-
-# ============================================================
-# MAIN WINDOW
-# ============================================================
 
 class MainWindow(QMainWindow):
-
     def __init__(self):
-
         super().__init__()
-
         self.setWindowTitle("Excel Automation Studio")
-        self.resize(1200, 820)
+        self.resize(1350, 900)
 
         self.workbook_paths: dict[str, Path] = {}
-        self.rules: list[MappingRule] = []
-
+        self.steps: list[AutomationStep] = []
+        self.editing_index: int | None = None
         self._updating_preview = False
 
         root = QWidget()
         self.setCentralWidget(root)
-
         layout = QVBoxLayout(root)
 
-        # ----------------------------------------------------
-        # HEADER
-        # ----------------------------------------------------
-
         header = QLabel("Excel Automation Studio")
-
-        header.setStyleSheet(
-            "font-size: 23px; font-weight: 700;"
-        )
-
+        header.setStyleSheet("font-size: 24px; font-weight: 700;")
         subtitle = QLabel(
-            "Transfer Excel ranges, preserve destination formatting, "
-            "and use Microsoft Excel for formula calculations."
+            "Build ordered Excel operations. Excel recalculates between steps "
+            "before the next operation starts."
         )
-
-        subtitle.setStyleSheet(
-            "color: #64748b;"
-        )
-
+        subtitle.setStyleSheet("color: #64748b;")
         layout.addWidget(header)
         layout.addWidget(subtitle)
 
-        # ----------------------------------------------------
-        # 1. WORKBOOKS
-        # ----------------------------------------------------
-
+        # Workbooks
         files_group = QGroupBox("1. Excel workbooks")
-
         files_layout = QHBoxLayout(files_group)
-
         self.file_list = QListWidget()
-
-        files_layout.addWidget(
-            self.file_list,
-            1
-        )
-
+        files_layout.addWidget(self.file_list, 1)
         file_buttons = QVBoxLayout()
-
-        add_button = QPushButton("Add workbooks")
-        add_button.clicked.connect(self.add_workbooks)
-
-        remove_button = QPushButton("Remove selected")
-        remove_button.clicked.connect(self.remove_selected)
-
-        file_buttons.addWidget(add_button)
-        file_buttons.addWidget(remove_button)
+        add_files = QPushButton("Add workbooks")
+        add_files.clicked.connect(self.add_workbooks)
+        remove_file = QPushButton("Remove selected")
+        remove_file.clicked.connect(self.remove_selected_workbook)
+        file_buttons.addWidget(add_files)
+        file_buttons.addWidget(remove_file)
         file_buttons.addStretch()
-
         files_layout.addLayout(file_buttons)
-
         layout.addWidget(files_group, 1)
 
-        # ----------------------------------------------------
-        # 2. MAPPING RULE
-        # ----------------------------------------------------
+        # Step editor
+        editor_group = QGroupBox("2. Create / edit automation step")
+        editor = QGridLayout(editor_group)
 
-        mapping_group = QGroupBox("2. Range mapping rule")
+        self.operation_type = QComboBox()
+        self.operation_type.addItem("Enter Value", "value")
+        self.operation_type.addItem("Copy Range", "copy")
+        self.operation_name = QLineEdit()
+        self.operation_name.setPlaceholderText("GUI label, e.g. Update Meter Reading")
 
-        grid = QGridLayout(mapping_group)
+        editor.addWidget(QLabel("Operation type"), 0, 0)
+        editor.addWidget(self.operation_type, 0, 1)
+        editor.addWidget(QLabel("Operation name (GUI only)"), 0, 2)
+        editor.addWidget(self.operation_name, 0, 3, 1, 3)
 
+        # Enter-value fields
+        self.value_group = QWidget()
+        value_grid = QGridLayout(self.value_group)
+        value_grid.setContentsMargins(0, 0, 0, 0)
+        self.value_dst_file = QComboBox()
+        self.value_dst_sheet = QComboBox()
+        self.value_dst_cell = QLineEdit("A1")
+        self.value_text = QLineEdit()
+        self.value_text.setPlaceholderText("Enter a number or text value")
+        value_grid.addWidget(QLabel("Workbook"), 0, 0)
+        value_grid.addWidget(self.value_dst_file, 0, 1)
+        value_grid.addWidget(QLabel("Worksheet"), 0, 2)
+        value_grid.addWidget(self.value_dst_sheet, 0, 3)
+        value_grid.addWidget(QLabel("Destination cell"), 1, 0)
+        value_grid.addWidget(self.value_dst_cell, 1, 1)
+        value_grid.addWidget(QLabel("Value to enter"), 1, 2)
+        value_grid.addWidget(self.value_text, 1, 3)
+
+        # Copy-range fields
+        self.copy_group = QWidget()
+        copy_grid = QGridLayout(self.copy_group)
+        copy_grid.setContentsMargins(0, 0, 0, 0)
         self.src_file = QComboBox()
         self.src_sheet = QComboBox()
         self.src_range = QLineEdit("A1:D3")
-
         self.dst_file = QComboBox()
         self.dst_sheet = QComboBox()
         self.dst_cell = QLineEdit("E1")
-
-        self.src_range.setPlaceholderText(
-            "Example: C5:L104"
-        )
-
-        self.dst_cell.setPlaceholderText(
-            "Example: C7"
-        )
-
-        grid.addWidget(QLabel("Source workbook"), 0, 0)
-        grid.addWidget(self.src_file, 0, 1)
-
-        grid.addWidget(QLabel("Source sheet"), 0, 2)
-        grid.addWidget(self.src_sheet, 0, 3)
-
-        grid.addWidget(QLabel("Source range"), 0, 4)
-        grid.addWidget(self.src_range, 0, 5)
-
-        grid.addWidget(QLabel("Destination workbook"), 1, 0)
-        grid.addWidget(self.dst_file, 1, 1)
-
-        grid.addWidget(QLabel("Destination sheet"), 1, 2)
-        grid.addWidget(self.dst_sheet, 1, 3)
-
-        grid.addWidget(QLabel("Destination starting cell"), 1, 4)
-        grid.addWidget(self.dst_cell, 1, 5)
-
-        # Destination preview
-
-        self.destination_preview = QLabel(
-            "Expected destination range: —"
-        )
-
+        copy_grid.addWidget(QLabel("Source workbook"), 0, 0)
+        copy_grid.addWidget(self.src_file, 0, 1)
+        copy_grid.addWidget(QLabel("Source worksheet"), 0, 2)
+        copy_grid.addWidget(self.src_sheet, 0, 3)
+        copy_grid.addWidget(QLabel("Source range"), 0, 4)
+        copy_grid.addWidget(self.src_range, 0, 5)
+        copy_grid.addWidget(QLabel("Destination workbook"), 1, 0)
+        copy_grid.addWidget(self.dst_file, 1, 1)
+        copy_grid.addWidget(QLabel("Destination worksheet"), 1, 2)
+        copy_grid.addWidget(self.dst_sheet, 1, 3)
+        copy_grid.addWidget(QLabel("Destination starting cell"), 1, 4)
+        copy_grid.addWidget(self.dst_cell, 1, 5)
+        self.destination_preview = QLabel("Expected destination range: —")
         self.destination_preview.setStyleSheet(
-            "font-weight: 600; color: #15803d; padding: 5px;"
+            "font-weight: 600; color: #15803d; padding: 4px;"
         )
+        copy_grid.addWidget(self.destination_preview, 2, 0, 1, 6)
 
-        grid.addWidget(
-            self.destination_preview,
-            2,
-            0,
-            1,
-            6
-        )
+        self.editor_stack = QStackedWidget()
+        self.editor_stack.addWidget(self.value_group)
+        self.editor_stack.addWidget(self.copy_group)
+        editor.addWidget(self.editor_stack, 1, 0, 1, 6)
 
-        add_rule_button = QPushButton("Add mapping")
-        add_rule_button.clicked.connect(self.add_mapping)
+        editor_buttons = QHBoxLayout()
+        self.add_step_button = QPushButton("Add step to sequence")
+        self.add_step_button.clicked.connect(self.add_or_update_step)
+        self.clear_editor_button = QPushButton("Clear fields")
+        self.clear_editor_button.clicked.connect(self.clear_editor)
+        editor_buttons.addStretch()
+        editor_buttons.addWidget(self.clear_editor_button)
+        editor_buttons.addWidget(self.add_step_button)
+        editor.addLayout(editor_buttons, 2, 0, 1, 6)
+        layout.addWidget(editor_group)
 
-        grid.addWidget(
-            add_rule_button,
-            3,
-            5
-        )
-
-        layout.addWidget(mapping_group)
-
-        # ----------------------------------------------------
-        # 3. MAPPING RULES TABLE
-        # ----------------------------------------------------
-
-        rules_group = QGroupBox("3. Mapping rules")
-
-        rules_layout = QVBoxLayout(rules_group)
-
-        self.rules_table = QTableWidget(0, 7)
-
-        self.rules_table.setHorizontalHeaderLabels([
-            "Source workbook",
-            "Source sheet",
-            "Source range",
-            "Destination workbook",
-            "Destination sheet",
-            "Destination start",
-            "Destination range",
+        # Ordered steps
+        steps_group = QGroupBox("3. Automation sequence — steps run from top to bottom")
+        steps_layout = QVBoxLayout(steps_group)
+        self.steps_table = QTableWidget(0, 7)
+        self.steps_table.setHorizontalHeaderLabels([
+            "Order", "Operation name", "Type", "Source / Value",
+            "Destination workbook", "Destination sheet", "Destination cell / range",
         ])
+        self.steps_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.steps_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.steps_table.setAlternatingRowColors(True)
+        self.steps_table.horizontalHeader().setStretchLastSection(True)
+        steps_layout.addWidget(self.steps_table)
 
-        self.rules_table.horizontalHeader().setStretchLastSection(
-            True
-        )
+        step_buttons = QHBoxLayout()
+        self.edit_step_button = QPushButton("Load selected to editor")
+        self.edit_step_button.clicked.connect(self.load_selected_step)
+        self.up_button = QPushButton("Move up")
+        self.up_button.clicked.connect(lambda: self.move_step(-1))
+        self.down_button = QPushButton("Move down")
+        self.down_button.clicked.connect(lambda: self.move_step(1))
+        self.remove_step_button = QPushButton("Remove selected step")
+        self.remove_step_button.clicked.connect(self.remove_selected_step)
+        for button in (self.edit_step_button, self.up_button,
+                       self.down_button, self.remove_step_button):
+            step_buttons.addWidget(button)
+        steps_layout.addLayout(step_buttons)
+        layout.addWidget(steps_group, 2)
 
-        self.rules_table.setAlternatingRowColors(True)
-
-        rules_layout.addWidget(self.rules_table)
-
-        remove_rule_button = QPushButton(
-            "Remove selected mapping"
-        )
-
-        remove_rule_button.clicked.connect(
-            self.remove_mapping
-        )
-
-        rules_layout.addWidget(
-            remove_rule_button,
-            alignment=Qt.AlignRight
-        )
-
-        layout.addWidget(rules_group, 2)
-
-        # ----------------------------------------------------
-        # 4. EXECUTION
-        # ----------------------------------------------------
-
-        bottom = QHBoxLayout()
-
-        self.run_button = QPushButton(
-            "Run automation"
-        )
-
-        self.run_button.setStyleSheet(
-            "font-weight: 700; padding: 9px 18px;"
-        )
-
-        self.run_button.clicked.connect(
-            self.run_automation
-        )
-
-        bottom.addStretch()
-        bottom.addWidget(self.run_button)
-
-        layout.addLayout(bottom)
-
-        # ----------------------------------------------------
-        # EXECUTION LOG
-        # ----------------------------------------------------
+        # Run
+        run_row = QHBoxLayout()
+        self.run_button = QPushButton("Run automation sequence")
+        self.run_button.setStyleSheet("font-weight: 700; padding: 10px 20px;")
+        self.run_button.clicked.connect(self.run_automation)
+        run_row.addStretch()
+        run_row.addWidget(self.run_button)
+        layout.addLayout(run_row)
 
         log_group = QGroupBox("Execution log")
-
         log_layout = QVBoxLayout(log_group)
-
         self.log = QTextEdit()
         self.log.setReadOnly(True)
-
         log_layout.addWidget(self.log)
-
         layout.addWidget(log_group, 2)
 
-        # ----------------------------------------------------
-        # SIGNALS
-        # ----------------------------------------------------
-
-        self.src_file.currentTextChanged.connect(
-            lambda _: self.refresh_sheets("source")
+        # Signals
+        self.operation_type.currentIndexChanged.connect(self.update_operation_view)
+        self.value_dst_file.currentTextChanged.connect(
+            lambda _: self.refresh_sheets("value_destination")
         )
-
+        self.src_file.currentTextChanged.connect(lambda _: self.refresh_sheets("source"))
         self.dst_file.currentTextChanged.connect(
-            lambda _: self.refresh_sheets("destination")
+            lambda _: self.refresh_sheets("copy_destination")
         )
+        self.src_range.textChanged.connect(self.update_destination_preview)
+        self.dst_cell.textChanged.connect(self.update_destination_preview)
+        self.update_operation_view()
 
-        self.src_range.textChanged.connect(
-            self.update_destination_preview
+    def update_operation_view(self):
+        self.editor_stack.setCurrentIndex(
+            0 if self.operation_type.currentData() == "value" else 1
         )
-
-        self.dst_cell.textChanged.connect(
-            self.update_destination_preview
-        )
-
-    # ========================================================
-    # WORKBOOK MANAGEMENT
-    # ========================================================
 
     def add_workbooks(self):
-
         paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Select Excel workbooks",
-            "",
+            self, "Select Excel workbooks", "",
             "Excel workbooks (*.xlsx *.xlsm *.xls)"
         )
-
         added = 0
-
         for raw in paths:
-
             path = Path(raw).resolve()
             name = path.name
-
             if name in self.workbook_paths:
                 continue
-
             try:
-
                 wb = load_workbook(
-                    path,
-                    read_only=True,
-                    data_only=False,
+                    path, read_only=True, data_only=False,
                     keep_vba=path.suffix.lower() == ".xlsm"
                 )
-
-                sheets = list(wb.sheetnames)
-
+                sheet_names = list(wb.sheetnames)
                 wb.close()
-
             except Exception as exc:
-
-                QMessageBox.warning(
-                    self,
-                    "Cannot read workbook",
-                    f"{name}: {exc}"
-                )
-
+                QMessageBox.warning(self, "Cannot read workbook", f"{name}: {exc}")
                 continue
-
             self.workbook_paths[name] = path
-
-            item = QListWidgetItem(
-                f"{name} ({len(sheets)} sheets)"
-            )
-
-            item.setData(
-                Qt.UserRole,
-                name
-            )
-
+            item = QListWidgetItem(f"{name} ({len(sheet_names)} sheets)")
+            item.setData(Qt.UserRole, name)
             self.file_list.addItem(item)
-
             added += 1
-
         if added:
             self.refresh_file_combos()
 
-    def remove_selected(self):
-
+    def remove_selected_workbook(self):
         item = self.file_list.currentItem()
-
         if not item:
             return
-
         name = item.data(Qt.UserRole)
-
         self.workbook_paths.pop(name, None)
-
-        self.file_list.takeItem(
-            self.file_list.row(item)
-        )
-
-        self.rules = [
-            rule for rule in self.rules
-            if rule.source_file != name
-            and rule.destination_file != name
+        self.file_list.takeItem(self.file_list.row(item))
+        self.steps = [
+            s for s in self.steps
+            if s.destination_file != name and s.source_file != name
         ]
-
-        self.refresh_rules_table()
+        self.editing_index = None
+        self.refresh_steps_table()
         self.refresh_file_combos()
 
     def refresh_file_combos(self):
-
         names = list(self.workbook_paths)
-
-        for combo in (
-            self.src_file,
-            self.dst_file
-        ):
-
+        combos = (self.value_dst_file, self.src_file, self.dst_file)
+        for combo in combos:
             current = combo.currentText()
-
             combo.blockSignals(True)
-
             combo.clear()
             combo.addItems(names)
-
             if current in names:
                 combo.setCurrentText(current)
-
             combo.blockSignals(False)
-
+        self.refresh_sheets("value_destination")
         self.refresh_sheets("source")
-        self.refresh_sheets("destination")
+        self.refresh_sheets("copy_destination")
 
     def refresh_sheets(self, side):
-
-        if side == "source":
-
-            combo = self.src_file
-            sheet_combo = self.src_sheet
-
+        if side == "value_destination":
+            file_combo, sheet_combo = self.value_dst_file, self.value_dst_sheet
+        elif side == "source":
+            file_combo, sheet_combo = self.src_file, self.src_sheet
         else:
-
-            combo = self.dst_file
-            sheet_combo = self.dst_sheet
-
-        name = combo.currentText()
-
+            file_combo, sheet_combo = self.dst_file, self.dst_sheet
+        name = file_combo.currentText()
         sheet_combo.clear()
-
         if name not in self.workbook_paths:
             return
-
         try:
-
             path = self.workbook_paths[name]
-
             wb = load_workbook(
-                path,
-                read_only=True,
-                data_only=False,
+                path, read_only=True, data_only=False,
                 keep_vba=path.suffix.lower() == ".xlsm"
             )
-
             sheet_combo.addItems(wb.sheetnames)
-
             wb.close()
-
         except Exception as exc:
-
-            self.log.append(
-                f"Could not read sheets for {name}: {exc}"
-            )
-
-    # ========================================================
-    # DESTINATION RANGE PREVIEW
-    # ========================================================
+            self.log.append(f"Could not read sheets for {name}: {exc}")
 
     def update_destination_preview(self):
-
         if self._updating_preview:
             return
-
         self._updating_preview = True
-
         try:
-
-            source_range = self.src_range.text().strip()
-            destination_cell = self.dst_cell.text().strip()
-
-            if not source_range or not destination_cell:
-
+            source = self.src_range.text().strip()
+            destination = self.dst_cell.text().strip()
+            if not source or not destination:
+                self.destination_preview.setText("Expected destination range: —")
+            else:
                 self.destination_preview.setText(
-                    "Expected destination range: —"
+                    "Expected destination range: "
+                    + calculate_destination_range(source, destination)
                 )
-
-                return
-
-            destination_range = calculate_destination_range(
-                source_range,
-                destination_cell
-            )
-
-            self.destination_preview.setText(
-                f"Expected destination range: {destination_range}"
-            )
-
         except Exception:
-
-            self.destination_preview.setText(
-                "Expected destination range: Invalid input"
-            )
-
+            self.destination_preview.setText("Expected destination range: Invalid input")
         finally:
-
             self._updating_preview = False
 
-    # ========================================================
-    # MAPPING MANAGEMENT
-    # ========================================================
-
-    def add_mapping(self):
-
-        if not self.workbook_paths:
-
-            QMessageBox.information(
-                self,
-                "Add workbooks",
-                "Load at least one workbook first."
-            )
-
-            return
-
+    def add_or_update_step(self):
         try:
-
-            # Capture the actual text entered by the user.
-
-            raw_source_range = self.src_range.text()
-            raw_destination = self.dst_cell.text()
-
-            normalized_source = normalize_range(
-                raw_source_range
-            )
-
-            normalized_destination = normalize_cell(
-                raw_destination
-            )
-
-            calculated_destination = calculate_destination_range(
-                normalized_source,
-                normalized_destination
-            )
-
-            rule = MappingRule(
-                source_file=self.src_file.currentText(),
-                source_sheet=self.src_sheet.currentText(),
-                source_range=normalized_source,
-                destination_file=self.dst_file.currentText(),
-                destination_sheet=self.dst_sheet.currentText(),
-                destination_cell=normalized_destination,
-            )
-
-            if not all([
-                rule.source_file,
-                rule.source_sheet,
-                rule.destination_file,
-                rule.destination_sheet
-            ]):
-
-                raise ValueError(
-                    "Select source and destination workbooks and sheets."
+            name = self.operation_name.text().strip()
+            if not name:
+                raise ValueError("Enter an operation name. This name is for the GUI only.")
+            op_type = self.operation_type.currentData()
+            if op_type == "value":
+                workbook = self.value_dst_file.currentText()
+                sheet = self.value_dst_sheet.currentText()
+                cell = normalize_cell(self.value_dst_cell.text())
+                if not workbook or not sheet:
+                    raise ValueError("Select a destination workbook and worksheet.")
+                step = AutomationStep(
+                    name=name, operation_type="value",
+                    destination_file=workbook, destination_sheet=sheet,
+                    destination_cell=cell, value=self.value_text.text()
                 )
-
-            self.rules.append(rule)
-
-            self.refresh_rules_table()
-
-            self.log.append("")
-            self.log.append(
-                "========== MAPPING CREATED =========="
-            )
-
-            self.log.append(
-                f"Destination field entered: {raw_destination!r}"
-            )
-
-            self.log.append(
-                f"Destination stored in rule: "
-                f"{rule.destination_cell!r}"
-            )
-
-            self.log.append(
-                f"Source range: {rule.source_range}"
-            )
-
-            self.log.append(
-                f"Calculated destination range: "
-                f"{calculated_destination}"
-            )
-
+            else:
+                src_file = self.src_file.currentText()
+                src_sheet = self.src_sheet.currentText()
+                dst_file = self.dst_file.currentText()
+                dst_sheet = self.dst_sheet.currentText()
+                source_range = normalize_range(self.src_range.text())
+                destination_cell = normalize_cell(self.dst_cell.text())
+                if not all((src_file, src_sheet, dst_file, dst_sheet)):
+                    raise ValueError("Select source and destination workbooks and worksheets.")
+                step = AutomationStep(
+                    name=name, operation_type="copy",
+                    source_file=src_file, source_sheet=src_sheet,
+                    source_range=source_range,
+                    destination_file=dst_file, destination_sheet=dst_sheet,
+                    destination_cell=destination_cell
+                )
+            if self.editing_index is None:
+                self.steps.append(step)
+                action = "Added"
+            else:
+                self.steps[self.editing_index] = step
+                action = "Updated"
+                self.editing_index = None
+                self.add_step_button.setText("Add step to sequence")
+            self.refresh_steps_table()
+            self.log.append(f"{action} operation: {name}")
+            self.clear_editor()
         except Exception as exc:
+            QMessageBox.warning(self, "Invalid operation", str(exc))
 
-            QMessageBox.warning(
-                self,
-                "Invalid mapping",
-                str(exc)
-            )
-
-    def refresh_rules_table(self):
-
-        self.rules_table.setRowCount(
-            len(self.rules)
-        )
-
-        for row, rule in enumerate(self.rules):
-
-            destination_range = calculate_destination_range(
-                rule.source_range,
-                rule.destination_cell
-            )
-
+    def refresh_steps_table(self):
+        self.steps_table.setRowCount(len(self.steps))
+        for row, step in enumerate(self.steps):
+            if step.operation_type == "value":
+                source_value = f"Value: {step.value!r}"
+                dest_range = step.destination_cell
+                type_label = "Enter Value"
+            else:
+                source_value = (
+                    f"{step.source_file} | {step.source_sheet}!{step.source_range}"
+                )
+                dest_range = calculate_destination_range(
+                    step.source_range, step.destination_cell
+                )
+                type_label = "Copy Range"
             values = [
-                rule.source_file,
-                rule.source_sheet,
-                rule.source_range,
-                rule.destination_file,
-                rule.destination_sheet,
-                rule.destination_cell,
-                destination_range,
+                str(row + 1), step.name, type_label, source_value,
+                step.destination_file, step.destination_sheet, dest_range
             ]
-
             for col, value in enumerate(values):
+                self.steps_table.setItem(row, col, QTableWidgetItem(str(value)))
+        self.steps_table.resizeColumnsToContents()
 
-                item = QTableWidgetItem(
-                    str(value)
-                )
+    def selected_step_index(self):
+        row = self.steps_table.currentRow()
+        return row if 0 <= row < len(self.steps) else None
 
-                self.rules_table.setItem(
-                    row,
-                    col,
-                    item
-                )
-
-    def remove_mapping(self):
-
-        row = self.rules_table.currentRow()
-
-        if row < 0:
+    def load_selected_step(self):
+        index = self.selected_step_index()
+        if index is None:
             return
+        step = self.steps[index]
+        self.editing_index = index
+        self.operation_name.setText(step.name)
+        if step.operation_type == "value":
+            self.operation_type.setCurrentIndex(0)
+            self.value_dst_file.setCurrentText(step.destination_file)
+            self.refresh_sheets("value_destination")
+            self.value_dst_sheet.setCurrentText(step.destination_sheet)
+            self.value_dst_cell.setText(step.destination_cell)
+            self.value_text.setText(step.value or "")
+        else:
+            self.operation_type.setCurrentIndex(1)
+            self.src_file.setCurrentText(step.source_file or "")
+            self.refresh_sheets("source")
+            self.src_sheet.setCurrentText(step.source_sheet or "")
+            self.src_range.setText(step.source_range or "")
+            self.dst_file.setCurrentText(step.destination_file)
+            self.refresh_sheets("copy_destination")
+            self.dst_sheet.setCurrentText(step.destination_sheet)
+            self.dst_cell.setText(step.destination_cell)
+        self.add_step_button.setText("Save changes to selected step")
 
-        self.rules.pop(row)
+    def move_step(self, direction):
+        index = self.selected_step_index()
+        if index is None:
+            return
+        target = index + direction
+        if not 0 <= target < len(self.steps):
+            return
+        self.steps[index], self.steps[target] = self.steps[target], self.steps[index]
+        self.refresh_steps_table()
+        self.steps_table.selectRow(target)
 
-        self.refresh_rules_table()
+    def remove_selected_step(self):
+        index = self.selected_step_index()
+        if index is None:
+            return
+        self.steps.pop(index)
+        self.editing_index = None
+        self.refresh_steps_table()
 
-    # ========================================================
-    # RUN AUTOMATION
-    # ========================================================
+    def clear_editor(self):
+        self.editing_index = None
+        self.operation_name.clear()
+        self.value_text.clear()
+        self.add_step_button.setText("Add step to sequence")
 
     def run_automation(self):
-
-        if not self.rules:
-
-            QMessageBox.information(
-                self,
-                "No mappings",
-                "Add at least one mapping rule."
-            )
-
+        if not self.steps:
+            QMessageBox.information(self, "No steps", "Add at least one automation step.")
             return
 
-        confirmation = QMessageBox.question(
-            self,
-            "Confirm automation",
-
-            "This operation will modify and save the ORIGINAL "
-            "Excel workbooks.\n\n"
-            "No separate output copies or automatic backups "
-            "will be created.\n\n"
-            "Do you want to continue?",
-
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+        formula_warning = (
+            "Existing formula cells in destination locations are protected. "
+            "If a step targets a formula cell, execution will stop at that step.\n\n"
         )
-
+        confirmation = QMessageBox.question(
+            self, "Confirm automation",
+            "This will modify and save the ORIGINAL selected workbooks.\n\n"
+            "Steps run in the displayed order. Excel calculation is triggered and "
+            "allowed to finish after every step, before the next step begins.\n\n"
+            + formula_warning
+            + "No backup copies will be created. Continue?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+        )
         if confirmation != QMessageBox.Yes:
             return
 
         self.run_button.setEnabled(False)
-
         try:
-
-            self.log.append(
-                "\n========== Starting automation =========="
-            )
-
-            self.log.append(
-                "Using Microsoft Excel COM automation."
-            )
-
-            # -----------------------------------------------
-            # DIAGNOSTIC: SHOW ALL MAPPINGS BEING SENT
-            # -----------------------------------------------
-
-            self.log.append(
-                "\n========== MAPPINGS BEING SENT =========="
-            )
-
-            for i, rule in enumerate(
-                self.rules,
-                start=1
-            ):
-
-                calculated_range = calculate_destination_range(
-                    rule.source_range,
-                    rule.destination_cell
-                )
-
-                self.log.append(
-                    f"Mapping {i}:"
-                )
-
-                self.log.append(
-                    f"  Source workbook: {rule.source_file}"
-                )
-
-                self.log.append(
-                    f"  Source sheet: {rule.source_sheet}"
-                )
-
-                self.log.append(
-                    f"  Source range: {rule.source_range}"
-                )
-
-                self.log.append(
-                    f"  Destination workbook: {rule.destination_file}"
-                )
-
-                self.log.append(
-                    f"  Destination sheet: {rule.destination_sheet}"
-                )
-
-                self.log.append(
-                    f"  Destination starting cell: "
-                    f"{rule.destination_cell!r}"
-                )
-
-                self.log.append(
-                    f"  Expected destination range: "
-                    f"{calculated_range}"
-                )
-
-            # -----------------------------------------------
-            # RUN ENGINE
-            # -----------------------------------------------
-
-            report = run_mappings(
-                list(self.workbook_paths.values()),
-                self.rules
-            )
-
-            self.log.append(
-                "\n========== RUN COMPLETED =========="
-            )
-
+            self.log.append("\n========== STARTING SEQUENTIAL AUTOMATION ==========")
+            for i, step in enumerate(self.steps, 1):
+                self.log.append(f"{i}. {step.name} [{step.operation_type}]")
+            report = run_automation(list(self.workbook_paths.values()), self.steps)
+            self.log.append("\n========== RUN COMPLETED ==========")
             for message in report.messages:
-
                 self.log.append(message)
-
-            if report.affected_cells:
-
-                self.log.append(
-                    "\nDestination ranges updated:"
-                )
-
-                for cell in report.affected_cells:
-
-                    self.log.append(
-                        f"  • {cell}"
-                    )
-
-            self.log.append(
-                "\nOriginal workbooks saved successfully."
-            )
-
             QMessageBox.information(
-                self,
-                "Automation finished",
-
-                f"Successfully saved "
-                f"{len(report.output_files)} original workbook(s)."
+                self, "Automation finished",
+                f"Successfully completed and saved {len(report.output_files)} workbook(s)."
             )
-
         except Exception as exc:
-
-            self.log.append(
-                f"\nERROR: {exc}"
-            )
-
-            QMessageBox.critical(
-                self,
-                "Automation failed",
-                str(exc)
-            )
-
+            self.log.append(f"\nERROR: {exc}")
+            QMessageBox.critical(self, "Automation failed", str(exc))
         finally:
-
             self.run_button.setEnabled(True)
 
 
-# ============================================================
-# APPLICATION ENTRY POINT
-# ============================================================
-
 def main():
-
     app = QApplication(sys.argv)
-
     app.setStyle("Fusion")
-
     window = MainWindow()
-
     window.show()
-
     sys.exit(app.exec())
 
 
 if __name__ == "__main__":
-
     main()

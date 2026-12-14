@@ -1,27 +1,30 @@
-
 from __future__ import annotations
 
-import re
 import math
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import pythoncom
 import win32com.client
 
 
-# ============================================================
-# DATA CLASSES
-# ============================================================
+CELL_PATTERN = re.compile(r"^\$?([A-Z]{1,3})\$?([1-9][0-9]*)$", re.I)
+
 
 @dataclass
-class MappingRule:
-    source_file: str
-    source_sheet: str
-    source_range: str
+class AutomationStep:
+    name: str
+    operation_type: str  # "value" or "copy"
     destination_file: str
     destination_sheet: str
     destination_cell: str
+    value: Optional[str] = None
+    source_file: Optional[str] = None
+    source_sheet: Optional[str] = None
+    source_range: Optional[str] = None
 
 
 @dataclass
@@ -31,628 +34,350 @@ class RunReport:
     affected_cells: list[str]
 
 
-# ============================================================
-# ADDRESS VALIDATION
-# ============================================================
-
-CELL_PATTERN = re.compile(
-    r"^\$?([A-Z]{1,3})\$?([1-9][0-9]*)$",
-    re.IGNORECASE
-)
-
-
 def normalize_cell(cell: str) -> str:
     if not isinstance(cell, str):
         raise ValueError("Cell address must be text.")
-
     cell = cell.strip().replace("$", "").upper()
-
     match = CELL_PATTERN.fullmatch(cell)
-
     if not match:
         raise ValueError(f"Invalid Excel cell address: {cell}")
-
-    column, row = match.groups()
-
-    column_number = 0
-
-    for char in column:
-        column_number = column_number * 26 + ord(char) - 64
-
-    if column_number > 16384 or int(row) > 1048576:
+    col, row = match.groups()
+    col_num = 0
+    for char in col:
+        col_num = col_num * 26 + ord(char) - 64
+    if col_num > 16384 or int(row) > 1048576:
         raise ValueError(f"Cell outside Excel limits: {cell}")
-
-    return f"{column}{row}"
+    return f"{col}{row}"
 
 
 def normalize_range(address: str) -> str:
     if not isinstance(address, str):
         raise ValueError("Source range must be text.")
-
-    address = address.strip().replace(" ", "").upper()
-
-    parts = address.split(":")
-
+    parts = address.strip().replace("$", "").replace(" ", "").upper().split(":")
     if len(parts) not in (1, 2):
         raise ValueError(f"Invalid Excel range: {address}")
-
     start = normalize_cell(parts[0])
     end = normalize_cell(parts[-1])
-
-    def position(cell):
-        match = CELL_PATTERN.fullmatch(cell)
-        column, row = match.groups()
-
-        column_number = 0
-
-        for char in column:
-            column_number = column_number * 26 + ord(char) - 64
-
-        return int(row), column_number
-
-    start_row, start_col = position(start)
-    end_row, end_col = position(end)
-
-    if end_row < start_row or end_col < start_col:
+    sr, sc = cell_to_position(start)
+    er, ec = cell_to_position(end)
+    if er < sr or ec < sc:
         raise ValueError(f"Invalid range order: {address}")
-
-    if start == end:
-        return start
-
-    return f"{start}:{end}"
+    return start if start == end else f"{start}:{end}"
 
 
-# ============================================================
-# COLUMN NUMBER TO EXCEL LETTER
-# ============================================================
+def cell_to_position(cell: str) -> tuple[int, int]:
+    match = CELL_PATTERN.fullmatch(normalize_cell(cell))
+    col, row = match.groups()
+    col_num = 0
+    for char in col:
+        col_num = col_num * 26 + ord(char) - 64
+    return int(row), col_num
+
 
 def column_letter(number: int) -> str:
     result = ""
-
     while number:
-        number, remainder = divmod(number - 1, 26)
-        result = chr(65 + remainder) + result
-
+        number, rem = divmod(number - 1, 26)
+        result = chr(65 + rem) + result
     return result
 
 
-def cell_address(row: int, column: int) -> str:
-    return f"{column_letter(column)}{row}"
+def cell_address(row: int, col: int) -> str:
+    return f"{column_letter(col)}{row}"
 
 
-# ============================================================
-# READ SOURCE RANGE
-# ============================================================
-
-def read_source_range(
-    source_ws,
-    start_row: int,
-    start_column: int,
-    row_count: int,
-    column_count: int,
-    messages: list[str]
-):
-    """
-    Read the source using absolute worksheet coordinates.
-
-    This deliberately does not use source.Cells.Item().
-    Every cell is addressed directly on the worksheet.
-    """
-
-    matrix = []
-
-    for row_offset in range(row_count):
-
-        row_values = []
-
-        for column_offset in range(column_count):
-
-            actual_row = start_row + row_offset
-            actual_column = start_column + column_offset
-
-            source_cell = source_ws.Cells.Item(
-                actual_row,
-                actual_column
-            )
-
-            value = source_cell.Value2
-
-            row_values.append(value)
-
-        matrix.append(tuple(row_values))
-
-    return tuple(matrix)
+def calculate_destination_range(source_range: str, destination_cell: str) -> str:
+    source_range = normalize_range(source_range)
+    destination_cell = normalize_cell(destination_cell)
+    start, end = (source_range.split(":") + [source_range.split(":")[-1]])[:2]
+    sr, sc = cell_to_position(start)
+    er, ec = cell_to_position(end)
+    dr, dc = cell_to_position(destination_cell)
+    rows, cols = er - sr + 1, ec - sc + 1
+    end_row, end_col = dr + rows - 1, dc + cols - 1
+    if end_row > 1048576 or end_col > 16384:
+        raise ValueError("Destination exceeds Excel worksheet limits.")
+    return f"{destination_cell}:{cell_address(end_row, end_col)}"
 
 
-# ============================================================
-# VALUE COMPARISON
-# ============================================================
-
-def values_equal(expected, actual) -> bool:
-
-    if expected is None and actual is None:
-        return True
-
-    if isinstance(expected, float) and isinstance(actual, float):
-
-        if math.isnan(expected) and math.isnan(actual):
-            return True
-
-    return expected == actual
-
-
-# ============================================================
-# WRITE DESTINATION RANGE
-# ============================================================
-
-def write_and_verify(
-    destination_ws,
-    matrix,
-    row_count: int,
-    column_count: int,
-    destination_start_row: int,
-    destination_start_column: int,
-    messages: list[str]
-):
-    """
-    Write each cell using absolute worksheet coordinates.
-
-    Does not use clipboard or PasteSpecial.
-    Does not overwrite destination formatting.
-    """
-
-    written_count = 0
-
-    for row_offset in range(row_count):
-
-        for column_offset in range(column_count):
-
-            expected = matrix[row_offset][column_offset]
-
-            actual_row = destination_start_row + row_offset
-            actual_column = destination_start_column + column_offset
-
-            address = cell_address(
-                actual_row,
-                actual_column
-            )
-
-            # Address the destination cell directly on the worksheet.
-            destination_cell = destination_ws.Cells.Item(
-                actual_row,
-                actual_column
-            )
-
-            # Write the value.
-            try:
-
-                destination_cell.Value2 = expected
-
-            except Exception as exc:
-
-                raise ValueError(
-                    f"Could not write destination cell {address}: {exc}"
-                ) from exc
-
-            # Read back and verify.
-            actual = destination_cell.Value2
-
-            if not values_equal(expected, actual):
-
-                raise ValueError(
-                    f"Verification failed at destination cell {address}.\n"
-                    f"Expected: {expected!r}\n"
-                    f"Received: {actual!r}"
+def _wait_for_calculation(excel, messages: list[str], timeout: int = 120) -> None:
+    """Run Excel's normal calculation and wait for its calculation state."""
+    try:
+        # xlCalculationState: 0 = Done, 1 = Calculating, 2 = Pending
+        excel.Calculate()
+        deadline = time.monotonic() + timeout
+        while int(excel.CalculationState) != 0:
+            if time.monotonic() > deadline:
+                raise TimeoutError(
+                    f"Excel calculation did not finish within {timeout} seconds."
                 )
-
-            written_count += 1
-
-    messages.append(
-        f"Successfully wrote and verified {written_count} cells."
-    )
-
-    return written_count
+            pythoncom.PumpWaitingMessages()
+            time.sleep(0.1)
+        messages.append("Excel calculation completed; calculation state is Done.")
+    except Exception as exc:
+        raise RuntimeError(f"Excel calculation failed or timed out: {exc}") from exc
 
 
-# ============================================================
-# MAIN AUTOMATION ENGINE
-# ============================================================
+def _ensure_no_formula(destination_range, label: str) -> None:
+    """Protect existing formulas from accidental replacement."""
+    try:
+        has_formula = destination_range.HasFormula
+        if has_formula is True:
+            raise ValueError(
+                f"{label} contains formula(s). This step was stopped to protect "
+                "existing formulas. Choose a non-formula destination cell/range."
+            )
+        # Mixed formula/non-formula ranges return None in Excel COM.
+        if has_formula is None:
+            formulas = destination_range.Formula
+            if isinstance(formulas, tuple):
+                for row in formulas:
+                    if isinstance(row, tuple):
+                        if any(isinstance(v, str) and v.startswith("=") for v in row):
+                            raise ValueError(
+                                f"{label} contains formula(s). This step was stopped "
+                                "to protect existing formulas."
+                            )
+                    elif isinstance(row, str) and row.startswith("="):
+                        raise ValueError(
+                            f"{label} contains formula(s). This step was stopped "
+                            "to protect existing formulas."
+                        )
+            elif isinstance(formulas, str) and formulas.startswith("="):
+                raise ValueError(
+                    f"{label} contains a formula. This step was stopped to protect it."
+                )
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Could not check formulas in {label}: {exc}") from exc
 
-def run_mappings(
-    workbook_paths: list[Path],
-    rules: list[MappingRule]
-) -> RunReport:
 
-    if not workbook_paths:
-        raise ValueError("Please select Excel workbooks.")
-
-    if not rules:
-        raise ValueError("Please add at least one mapping.")
-
-    # --------------------------------------------------------
-    # WORKBOOK PATHS
-    # --------------------------------------------------------
-
-    by_name = {
-        Path(path).name: Path(path).resolve()
-        for path in workbook_paths
-    }
-
-    if len(by_name) != len(workbook_paths):
+def _read_matrix(ws, source_range):
+    rng = ws.Range(source_range)
+    rows = int(rng.Rows.Count)
+    cols = int(rng.Columns.Count)
+    raw = rng.Value2
+    if rows == 1 and cols == 1:
+        matrix = ((raw,),)
+    elif rows == 1:
+        matrix = (tuple(raw),)
+    elif cols == 1:
+        matrix = tuple((row[0] if isinstance(row, tuple) else row,) for row in raw)
+    else:
+        matrix = tuple(tuple(row) for row in raw)
+    if len(matrix) != rows or any(len(row) != cols for row in matrix):
         raise ValueError(
-            "Multiple selected workbooks have the same filename."
+            f"Excel returned an unexpected source shape for {source_range}; "
+            f"expected {rows} x {cols}."
         )
+    return matrix, rows, cols
 
-    # --------------------------------------------------------
-    # VALIDATE WORKBOOKS
-    # --------------------------------------------------------
 
+def _values_equal(a, b):
+    if a is None and b is None:
+        return True
+    if isinstance(a, float) and isinstance(b, float):
+        if math.isnan(a) and math.isnan(b):
+            return True
+    return a == b
+
+
+def _write_matrix(ws, start_cell: str, matrix, rows: int, cols: int, label: str):
+    dest_start = ws.Range(start_cell)
+    start_row, start_col = int(dest_start.Row), int(dest_start.Column)
+    end_row, end_col = start_row + rows - 1, start_col + cols - 1
+    if end_row > 1048576 or end_col > 16384:
+        raise ValueError(f"{label} exceeds Excel worksheet limits.")
+    end_cell = cell_address(end_row, end_col)
+    dest_range = ws.Range(start_cell, end_cell)
+    _ensure_no_formula(dest_range, label)
+
+    # A 2-D tuple assignment is fast and preserves destination formatting.
+    payload = matrix
+    if rows == 1 and cols == 1:
+        dest_range.Value2 = payload[0][0]
+    elif rows == 1:
+        dest_range.Value2 = (payload[0],)
+    elif cols == 1:
+        dest_range.Value2 = tuple((r[0],) for r in payload)
+    else:
+        dest_range.Value2 = payload
+
+    # Verify dimensions and values after writing.
+    actual, actual_rows, actual_cols = _read_matrix(ws, f"{start_cell}:{end_cell}")
+    if (actual_rows, actual_cols) != (rows, cols):
+        raise ValueError(f"Destination verification failed for {label}: wrong dimensions.")
+    for r in range(rows):
+        for c in range(cols):
+            if not _values_equal(matrix[r][c], actual[r][c]):
+                raise ValueError(
+                    f"Verification failed at {cell_address(start_row+r, start_col+c)}. "
+                    f"Expected {matrix[r][c]!r}, received {actual[r][c]!r}."
+                )
+    return f"{start_cell}:{end_cell}", rows * cols
+
+
+def run_automation(workbook_paths: list[Path], steps: list[AutomationStep]) -> RunReport:
+    if not workbook_paths:
+        raise ValueError("Please add at least one workbook.")
+    if not steps:
+        raise ValueError("Please add at least one automation step.")
+
+    by_name = {Path(p).name: Path(p).resolve() for p in workbook_paths}
+    if len(by_name) != len(workbook_paths):
+        raise ValueError("Two selected workbooks have the same filename.")
     for name, path in by_name.items():
-
         if not path.exists():
-            raise FileNotFoundError(
-                f"Workbook not found: {path}"
-            )
-
+            raise FileNotFoundError(f"Workbook not found: {path}")
         if path.suffix.lower() not in (".xlsx", ".xlsm", ".xls"):
-            raise ValueError(
-                f"Unsupported Excel file: {name}"
-            )
+            raise ValueError(f"Unsupported Excel file: {name}")
 
-    # --------------------------------------------------------
-    # VALIDATE MAPPINGS
-    # --------------------------------------------------------
-
-    for index, rule in enumerate(rules, start=1):
-
-        if rule.source_file not in by_name:
-            raise ValueError(
-                f"Mapping {index}: source workbook not selected."
-            )
-
-        if rule.destination_file not in by_name:
-            raise ValueError(
-                f"Mapping {index}: destination workbook not selected."
-            )
-
-        rule.source_range = normalize_range(rule.source_range)
-
-        rule.destination_cell = normalize_cell(
-            rule.destination_cell
-        )
-
-        if not rule.source_sheet or not rule.destination_sheet:
-            raise ValueError(
-                f"Mapping {index}: worksheet selection is missing."
-            )
-
-    # --------------------------------------------------------
-    # INITIALIZE EXCEL
-    # --------------------------------------------------------
+    # Validate all steps before opening Excel.
+    for i, step in enumerate(steps, 1):
+        if not step.name.strip():
+            raise ValueError(f"Step {i}: operation name is required.")
+        if step.operation_type not in ("value", "copy"):
+            raise ValueError(f"Step {i}: unsupported operation type.")
+        if step.destination_file not in by_name:
+            raise ValueError(f"Step {i}: destination workbook is not loaded.")
+        if not step.destination_sheet:
+            raise ValueError(f"Step {i}: destination worksheet is missing.")
+        step.destination_cell = normalize_cell(step.destination_cell)
+        if step.operation_type == "copy":
+            if step.source_file not in by_name:
+                raise ValueError(f"Step {i}: source workbook is not loaded.")
+            if not step.source_sheet:
+                raise ValueError(f"Step {i}: source worksheet is missing.")
+            step.source_range = normalize_range(step.source_range or "")
 
     pythoncom.CoInitialize()
-
     excel = None
     books = {}
-    opened_books = []
-
+    opened = []
     messages = []
-    affected_cells = []
-    saved_paths = []
-
-    old_screen_updating = None
-    old_display_alerts = None
-    old_enable_events = None
+    affected = []
+    saved = []
+    old_settings = {}
 
     try:
-
-        excel = win32com.client.DispatchEx(
-            "Excel.Application"
-        )
-
-        old_screen_updating = excel.ScreenUpdating
-        old_display_alerts = excel.DisplayAlerts
-        old_enable_events = excel.EnableEvents
-
+        excel = win32com.client.DispatchEx("Excel.Application")
+        for prop in ("ScreenUpdating", "DisplayAlerts", "EnableEvents"):
+            old_settings[prop] = getattr(excel, prop)
         excel.Visible = False
         excel.ScreenUpdating = False
         excel.DisplayAlerts = False
 
-        # Keep Excel's existing calculation mode.
-        # Do not force full-workbook recalculation.
-
-        # ----------------------------------------------------
-        # OPEN WORKBOOKS
-        # ----------------------------------------------------
-
         for name, path in by_name.items():
-
-            workbook = excel.Workbooks.Open(
+            wb = excel.Workbooks.Open(
                 Filename=str(path),
                 UpdateLinks=0,
                 ReadOnly=False,
                 IgnoreReadOnlyRecommended=True,
-                AddToMru=False
+                AddToMru=False,
             )
-
-            if workbook.ReadOnly:
-
-                workbook.Close(SaveChanges=False)
-
+            if wb.ReadOnly:
+                wb.Close(SaveChanges=False)
                 raise PermissionError(
-                    f"{name} opened as read-only. "
-                    "Close other Excel instances using this file."
+                    f"{name} opened read-only. Close other Excel instances using it."
                 )
+            books[name] = wb
+            opened.append(wb)
+            messages.append(f"Opened workbook: {name}")
 
-            books[name] = workbook
-            opened_books.append(workbook)
-
-            messages.append(
-                f"Opened workbook: {name}"
-            )
-
-        # ----------------------------------------------------
-        # EXECUTE MAPPINGS
-        # ----------------------------------------------------
-
-        for index, rule in enumerate(rules, start=1):
-
-            messages.append("")
-            messages.append(
-                f"========== MAPPING {index} =========="
-            )
-
-            source_wb = books[rule.source_file]
-            destination_wb = books[rule.destination_file]
-
-            # Get source worksheet.
+        for index, step in enumerate(steps, 1):
+            messages.extend(["", f"========== STEP {index}: {step.name} =========="])
+            dest_wb = books[step.destination_file]
             try:
-
-                source_ws = source_wb.Worksheets.Item(
-                    rule.source_sheet
-                )
-
+                dest_ws = dest_wb.Worksheets.Item(step.destination_sheet)
             except Exception as exc:
-
                 raise ValueError(
-                    f"Mapping {index}: source sheet "
-                    f"'{rule.source_sheet}' not found."
+                    f"Step {index}: destination sheet '{step.destination_sheet}' "
+                    f"not found in {step.destination_file}."
                 ) from exc
 
-            # Get destination worksheet.
-            try:
-
-                destination_ws = destination_wb.Worksheets.Item(
-                    rule.destination_sheet
+            if step.operation_type == "value":
+                dest = dest_ws.Range(step.destination_cell)
+                _ensure_no_formula(dest, f"{step.destination_file}!{step.destination_sheet}!{step.destination_cell}")
+                # Text entry is literal text; numeric-looking input is converted to a number.
+                raw = step.value if step.value is not None else ""
+                if raw == "":
+                    value = ""
+                else:
+                    try:
+                        value = float(raw) if "." in raw else int(raw)
+                    except (TypeError, ValueError):
+                        value = raw
+                dest.Value2 = value
+                actual = dest.Value2
+                if not _values_equal(value, actual):
+                    raise ValueError(
+                        f"Verification failed at {step.destination_cell}: "
+                        f"expected {value!r}, received {actual!r}."
+                    )
+                destination_address = step.destination_cell
+                messages.append(
+                    f"Entered value {value!r} into "
+                    f"{step.destination_file}!{step.destination_sheet}!{destination_address}."
+                )
+                affected.append(
+                    f"{step.destination_file}: {step.destination_sheet}!{destination_address}"
                 )
 
-            except Exception as exc:
+            else:
+                src_wb = books[step.source_file]
+                try:
+                    src_ws = src_wb.Worksheets.Item(step.source_sheet)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Step {index}: source sheet '{step.source_sheet}' "
+                        f"not found in {step.source_file}."
+                    ) from exc
 
-                raise ValueError(
-                    f"Mapping {index}: destination sheet "
-                    f"'{rule.destination_sheet}' not found."
-                ) from exc
-
-            # ------------------------------------------------
-            # SOURCE RANGE
-            # ------------------------------------------------
-
-            source = source_ws.Range(
-                rule.source_range
-            )
-
-            source_start_row = int(source.Row)
-            source_start_column = int(source.Column)
-
-            row_count = int(source.Rows.Count)
-            column_count = int(source.Columns.Count)
-
-            source_address = source.Address
-
-            messages.append(
-                f"Source: {rule.source_file} | "
-                f"{rule.source_sheet}!{source_address}"
-            )
-
-            messages.append(
-                f"Source starting position: "
-                f"{cell_address(source_start_row, source_start_column)}"
-            )
-
-            messages.append(
-                f"Source dimensions: {row_count} x {column_count}"
-            )
-
-            # ------------------------------------------------
-            # DESTINATION STARTING CELL
-            # ------------------------------------------------
-
-            destination_start = destination_ws.Range(
-                rule.destination_cell
-            )
-
-            destination_start_row = int(destination_start.Row)
-            destination_start_column = int(destination_start.Column)
-
-            # Check Excel row limit.
-            if destination_start_row + row_count - 1 > 1048576:
-
-                raise ValueError(
-                    "Destination exceeds Excel row limit."
+                matrix, rows, cols = _read_matrix(src_ws, step.source_range)
+                destination_address, count = _write_matrix(
+                    dest_ws, step.destination_cell, matrix, rows, cols,
+                    f"{step.destination_file}!{step.destination_sheet}!{step.destination_cell}",
+                )
+                messages.append(
+                    f"Copied {step.source_file}!{step.source_sheet}!{step.source_range} "
+                    f"to {step.destination_file}!{step.destination_sheet}!{destination_address} "
+                    f"({rows} x {cols}, {count} cells)."
+                )
+                affected.append(
+                    f"{step.destination_file}: {step.destination_sheet}!{destination_address}"
                 )
 
-            # Check Excel column limit.
-            if destination_start_column + column_count - 1 > 16384:
+            # Critical sequencing: calculate and wait before starting the next step.
+            _wait_for_calculation(excel, messages)
 
-                raise ValueError(
-                    "Destination exceeds Excel column limit."
-                )
+        for name, wb in books.items():
+            wb.Save()
+            saved.append(by_name[name])
+            messages.append(f"Saved original workbook: {name}")
 
-            destination_end_row = (
-                destination_start_row + row_count - 1
-            )
-
-            destination_end_column = (
-                destination_start_column + column_count - 1
-            )
-
-            destination_start_address = cell_address(
-                destination_start_row,
-                destination_start_column
-            )
-
-            destination_end_address = cell_address(
-                destination_end_row,
-                destination_end_column
-            )
-
-            destination_address = (
-                f"{destination_start_address}:"
-                f"{destination_end_address}"
-            )
-
-            messages.append(
-                f"Destination: {rule.destination_file} | "
-                f"{rule.destination_sheet}!{destination_address}"
-            )
-
-            messages.append(
-                f"Destination starting position: "
-                f"{destination_start_address}"
-            )
-
-            messages.append(
-                f"Expected destination dimensions: "
-                f"{row_count} x {column_count}"
-            )
-
-            # ------------------------------------------------
-            # READ COMPLETE SOURCE BEFORE WRITING
-            # ------------------------------------------------
-
-            messages.append(
-                "Reading source cells using absolute coordinates..."
-            )
-
-            matrix = read_source_range(
-                source_ws=source_ws,
-                start_row=source_start_row,
-                start_column=source_start_column,
-                row_count=row_count,
-                column_count=column_count,
-                messages=messages
-            )
-
-            messages.append(
-                f"Read {row_count * column_count} source cells."
-            )
-
-            messages.append(
-                f"First source value: {matrix[0][0]!r}"
-            )
-
-            messages.append(
-                f"Last source value: {matrix[-1][-1]!r}"
-            )
-
-            # ------------------------------------------------
-            # WRITE DESTINATION
-            # ------------------------------------------------
-
-            messages.append(
-                "Writing destination cells using absolute coordinates..."
-            )
-
-            write_and_verify(
-                destination_ws=destination_ws,
-                matrix=matrix,
-                row_count=row_count,
-                column_count=column_count,
-                destination_start_row=destination_start_row,
-                destination_start_column=destination_start_column,
-                messages=messages
-            )
-
-            affected_cells.append(
-                f"{rule.destination_file}: "
-                f"{rule.destination_sheet}!"
-                f"{destination_address}"
-            )
-
-        # ----------------------------------------------------
-        # SAVE ORIGINAL WORKBOOKS
-        # ----------------------------------------------------
-
-        for name, workbook in books.items():
-
-            workbook.Save()
-
-            saved_paths.append(
-                by_name[name]
-            )
-
-            messages.append(
-                f"Saved original workbook: {name}"
-            )
-
-        messages.append(
-            "Existing Excel calculation mode retained."
-        )
-
-        messages.append(
-            "No forced full-workbook recalculation performed."
-        )
-
-        messages.append(
-            "All mappings completed successfully."
-        )
-
-        return RunReport(
-            output_files=saved_paths,
-            messages=messages,
-            affected_cells=sorted(set(affected_cells))
-        )
+        messages.append("All automation steps completed in the configured order.")
+        return RunReport(saved, messages, affected)
 
     finally:
-
-        # ----------------------------------------------------
-        # CLOSE WORKBOOKS
-        # ----------------------------------------------------
-
-        for workbook in reversed(opened_books):
-
+        for wb in reversed(opened):
             try:
-                workbook.Close(SaveChanges=False)
-
+                wb.Close(SaveChanges=False)
             except Exception:
                 pass
-
-        # ----------------------------------------------------
-        # RESTORE EXCEL SETTINGS
-        # ----------------------------------------------------
-
         if excel is not None:
-
-            try:
-
-                if old_enable_events is not None:
-                    excel.EnableEvents = old_enable_events
-
-                if old_display_alerts is not None:
-                    excel.DisplayAlerts = old_display_alerts
-
-                if old_screen_updating is not None:
-                    excel.ScreenUpdating = old_screen_updating
-
-            except Exception:
-                pass
-
+            for prop, value in old_settings.items():
+                try:
+                    setattr(excel, prop, value)
+                except Exception:
+                    pass
             try:
                 excel.Quit()
-
             except Exception:
                 pass
-
-            excel = None
-
         pythoncom.CoUninitialize()
+
+
+# Backwards-compatible alias for older imports.
+def run_mappings(workbook_paths: list[Path], rules: list[AutomationStep]) -> RunReport:
+    return run_automation(workbook_paths, rules)
